@@ -13,7 +13,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m build
 ```
 
-서비스에서 로컬로 개발할 때는 **해당 서비스의 가상환경에서** `python -m pip install -e ../tradeflow-common`을 실행할 수 있습니다. DB 저장 기능은 `python -m pip install -e '../tradeflow-common[storage]'`로 설치합니다. 배포 이미지는 상위 폴더의 코드를 직접 import하지 않고 빌드한 wheel을 설치합니다. 예: `python -m pip install '/artifacts/tradeflow_common-0.2.0-py3-none-any.whl[storage]'`. 서비스의 CI·Docker 빌드에 배포할 정확한 Common 버전/아티팩트를 공급하는 작업은 서비스 연결 시 추가합니다. 현재 서비스 의존성은 변경하지 않았고 패키지 저장소 발행도 구성하지 않았습니다.
+서비스에서 로컬로 개발할 때는 **해당 서비스의 가상환경에서** `python -m pip install -e ../tradeflow-common`을 실행할 수 있습니다. DB 저장 기능은 `python -m pip install -e '../tradeflow-common[storage]'`로 설치합니다. 배포 이미지는 상위 폴더의 코드를 직접 import하지 않고 빌드한 wheel을 설치합니다. 예: `python -m pip install '/artifacts/tradeflow_common-0.3.0-py3-none-any.whl[storage]'`. 서비스의 CI·Docker 빌드에 배포할 정확한 Common 버전/아티팩트를 공급하는 작업은 서비스 연결 시 추가합니다. 현재 서비스 의존성은 변경하지 않았고 패키지 저장소 발행도 구성하지 않았습니다.
 
 ## 메시지 봉투
 
@@ -97,7 +97,7 @@ TRADEFLOW_TEST_SQS_ENDPOINT=http://127.0.0.1:4566 .venv/bin/python -m pytest -q 
 
 각 실행이 만드는 고유 이름의 live 검증 큐만 사용·정리합니다. Standard/FIFO 실제 발행·수신·미삭제 재전달·가시성 변경·명시적 삭제·FIFO 중복 제거·모드 오류 후 재전달을 확인합니다. TF-10의 고정 검증 큐·기존 DB·Upbit에는 접근하지 않습니다. PR CI는 개인 토큰·kind 없이 경계 테스트와 wheel/sdist 빌드를 실행합니다.
 
-무료 LocalStack은 재시작 시 메시지가 초기화됩니다. 이미 Outbox에 발행 성공으로 기록한 이벤트는 이 초기화만으로 자동 재발행되지 않습니다. 소비 완료 확인·재조정·명시적 재발행은 후속 설계에서 검증합니다. SNS/Kafka, 발행 Worker, 실제 주문·정산 payload와 IAM 운영 검증은 현재 범위 밖입니다.
+무료 LocalStack은 재시작 시 메시지가 초기화됩니다. 이미 Outbox에 발행 성공으로 기록한 이벤트는 이 초기화만으로 자동 재발행되지 않습니다. 소비 완료 확인·재조정·명시적 재발행은 후속 설계에서 검증합니다. SNS/Kafka, FIFO 주문용 발행 Worker, 실제 서비스 배포·주문/정산 payload와 IAM 운영 검증은 현재 범위 밖입니다.
 
 ## TF-12 Outbox/Inbox 저장 기반
 
@@ -142,7 +142,7 @@ queue.delete(delivery)
 
 savepoint는 Inbox와 블록 안의 SQL이 부분 반영되지 않게 하지만 외부 업무 트랜잭션을 커밋하지 않습니다. **블록 내부에서 commit/rollback하거나 외부 API를 호출하지 않습니다.** ORM 사용자는 블록을 벗어나기 전에 `flush()`하고 실패 시 해당 Session의 트랜잭션을 롤백해야 합니다. Common이 ORM의 모든 지연 변경·다른 세션·다른 DB까지 원자적으로 묶어주는 것은 아닙니다. 별도 SQL 연결을 열어 업무를 반영해서도 안 됩니다.
 
-발행기는 `load_outbox`로 저장한 ID·시각·본문을 읽어 SQS에 보내고, 접수 성공 후 `mark_published(..., destination=..., sqs_message_id=...)`로 **대상 하나**만 기록합니다. 이미 기록됐으면 최초 메시지 ID를 보존하고 `False`를 반환합니다. 이 함수는 발행 권한 획득·임대·중복 발행 차단이 아니며 여러 발행기가 동시에 SQS에 보내는 것을 막지 않습니다. 발행 순서·SKIP LOCKED·lease·재시도 정책은 후속 Worker 구현에서 함께 설계해야 합니다. `published_at`은 소비/정산 완료가 아닙니다.
+발행기는 `load_outbox`로 저장한 ID·시각·본문을 읽어 SQS에 보내고, 접수 성공 후 `mark_published(..., destination=..., sqs_message_id=...)`로 **대상 하나**만 기록합니다. 이미 기록됐으면 최초 메시지 ID를 보존하고 `False`를 반환합니다. 이 함수는 발행 권한 획득·임대·중복 발행 차단이 아니며 여러 발행기가 동시에 SQS에 보내는 것을 막지 않습니다. Standard 발행 Worker는 아래 TF-13 절을 참고합니다. FIFO 발행 순서·lease·계좌별 선행 메시지의 불확실한 결과 처리는 후속 주문 경로에서 함께 설계합니다. `published_at`은 소비/정산 완료가 아닙니다.
 
 Common의 DB 오류는 SQL·본문·원래 DB 예외 체인을 포함하지 않는 `MessagingStorageError`입니다. 교착·직렬화 실패의 `retryable_transaction=True`도 전체 업무 트랜잭션 재시도 검토 신호이며 자동 재시도하지 않습니다. 서비스의 엔진도 `hide_parameters=True`를 사용하고 SQL DEBUG·예외 인자 로깅을 끕니다. 기록 정리·보존 기간·발행 완료 상태의 재조정 API는 아직 구현하지 않았으며 사용 중인 이벤트를 임의 삭제하지 않습니다.
 
@@ -156,3 +156,49 @@ TRADEFLOW_COMMON_TEST_POSTGRES=1 .venv/bin/python -m pytest -q -m postgres
 ```
 
 검증 범위는 업무/Outbox 원자적 롤백·커밋, 대상별 완료, 재호출 상태 보존, 본문/모드/대상 충돌, Inbox 외부·블록 롤백, ACK 유실 후 중복 소비, 실제 동시 중복 소비·경쟁 후 롤백 복구, 숨은 commit 방지입니다. 테스트의 statement/lock timeout은 검증이 무한 대기하지 않기 위한 값이며 운영 재시도 정책이 아닙니다. PR CI는 매번 별도 PostgreSQL 16을 만들어 이 검증을 실행합니다. 이것은 서비스 런타임의 공통 DB를 추가하는 구성이 아닙니다.
+
+
+## TF-13 Standard Outbox 발행 Worker
+
+`tradeflow_common.messaging.publisher.OutboxPublisher`가 TF-11의 SQS 어댑터와 TF-12의 저장 기반을 연결합니다. 앱이 제공한 엔진·저장소·대상별 큐를 사용하며 새 테이블·컬럼·임대/보존 설정을 추가하지 않습니다. 기존 서비스 배포·DB 마이그레이션은 아직 적용하지 않았습니다.
+
+```python
+from tradeflow_common.messaging.publisher import OutboxPublisher
+
+# engine/store/queue는 해당 서비스가 구성합니다. 모드와 DB 연결 책임도 서비스에 있습니다.
+publisher = OutboxPublisher(engine, store, routes={"asset-live": asset_queue, "notification": notification_queue})
+result = publisher.run_once("asset-live")
+# result가 Published면 DB commit까지 성공했고, None이면 현재 Worker가 가져올 대상이 없습니다.
+```
+
+각 `run_once`는 대상의 미발행 행 하나를 `FOR UPDATE OF outbox_deliveries SKIP LOCKED`로 가져옵니다. 저장된 원래 이벤트를 읽어 SQS에 보내고 해당 대상만 발행 완료로 기록한 뒤 커밋합니다. 잠금은 **SQS 요청이 끝날 때까지 유지**됩니다. 다른 Worker는 잠긴 행을 건너뛰어 다른 이벤트/대상을 처리하며, 미커밋 Outbox는 읽지 않습니다. `None`은 지정 대상에 지금 가져올 행이 없다는 의미이고 다른 대상까지 모두 완료됐다는 뜻은 아닙니다.
+
+이 Worker는 **Standard 큐 전용**입니다. FIFO 큐·저장소와 다른 거래 모드·로컬/운영 큐 혼합·독립 전달 대상에 같은 큐 URL을 넣으면 시작 전에 거절합니다. SQL 정렬은 조회 우선순위일 뿐 업무 순서 보장이 아닙니다. 계좌별 순서·불확실한 선행 발행 처리 규칙 없이 FIFO 주문 경로에 재사용하면 안 됩니다.
+
+### 재시도와 종료
+
+`publisher.run(stop_event, idle_seconds=..., retry_seconds=..., on_failure=...)`로 대상별 polling을 반복할 수 있습니다. 유휴·실패 간격은 양수로 **호출자가 명시**해야 하며 운영 기본값은 없습니다. 한 대상의 일시 장애 대기 중에도 준비된 다른 대상을 순환 처리합니다. 실패 콜백은 필수이며 `PublisherFailure(destination, kind, outcome_unknown)`만 전달하고 본문·큐 URL·SDK 원문은 포함하지 않습니다. 콜백의 오류는 숨기지 않습니다.
+
+- 일시적/불확실한 SQS 전송·DB 실패는 같은 Outbox를 다시 조회해 재시도합니다.
+- 명확한 인증 누락·권한 거절·SDK 요청 인자 오류는 네트워크 장애로 무한 재시도하지 않고 예외를 전달합니다. 이 경우 실행 중인 run 호출이 종료되므로 상위 프로세스에서 설정 수정·알림·재시작을 처리해야 합니다. 전략 상태나 이미 발행된 대상 상태를 취소하지는 않습니다.
+- `stop_event.set()`은 대기에서 깨어나 새 시도를 중단합니다. 이미 진행 중인 동기 DB/SQS 요청을 강제 취소하지는 않습니다. SDK 타임아웃·재시도·DB의 idle-in-transaction 타임아웃·종료 유예 시간·Worker 수와 DB 풀 크기는 서비스 배포에서 함께 검토해야 합니다.
+- 재시도 대기 시각은 프로세스 메모리입니다. 재시작 시 대기 시간이 초기화될 수 있지만 이벤트/대상 발행 상태는 DB에 남습니다. 별도 보존·정리·재시도 한도 정책은 AWS 서비스 설정을 확정하는 단계에 정합니다.
+
+### 중복과 장애 경계
+
+SQS 접수 후 DB 기록/commit 전에 장애가 나면 미발행 상태가 유지돼 **같은 이벤트 ID·시각·본문으로 재발행**할 수 있습니다. DB commit 응답이 유실되면 재조회 결과가 발행 완료일 수도 있습니다. Standard 메시지 중복은 허용되며 소비자의 Inbox와 업무 중복 키가 반영을 보호해야 합니다. 발행 성공을 소비/정산 완료로 해석하지 않습니다.
+
+행 잠금은 DB 연결이 유지되는 동안의 분담입니다. 연결이 끊겨 잠금이 해제된 뒤 기존 SQS 요청이 늦게 성공할 수도 있습니다. SQS 요청을 fencing하거나 exactly-once·외부 주문 실행 권한을 보장하지 않습니다. 특히 이것을 FIFO 계좌별 순서 보장으로 설명해서는 안 됩니다. 무료 LocalStack 초기화로 이미 접수된 메시지가 사라지는 경우도 자동 재발행하지 않습니다.
+
+### 실제 검증
+
+기존 PostgreSQL 테스트 설정으로 `tests/test_publisher_postgres.py`를 실행합니다. 실제 행 잠금/건너뛰기·대상별 독립 상태·전송 실패 rollback·SQS 접수 후 DB commit 실패 시 동일 이벤트 재발행을 확인합니다. SQS 오류는 이 테스트에서 주입하고 실제 API 요청은 하지 않습니다.
+
+전체 경로는 **PostgreSQL과 LocalStack 둘 다 명시**하고 다음을 실행합니다. 두 서비스의 port-forward와 비밀값을 출력하지 않는 테스트 DB 환경변수 공급이 먼저 필요합니다.
+
+```bash
+TRADEFLOW_COMMON_TEST_POSTGRES=1 TRADEFLOW_TEST_SQS_ENDPOINT=http://127.0.0.1:4566 \
+  .venv/bin/python -m pytest -q tests/test_publisher_localstack.py
+```
+
+임시 Standard 큐에 실제 발행한 뒤 DB 기록 실패를 주입하고 다시 발행합니다. 두 메시지를 Inbox로 처리해 업무 반영이 한 번인 것을 확인하며 테스트 큐/스키마만 정리합니다. PR CI는 토큰 없이 일회용 PostgreSQL에서 Worker 경쟁·장애 테스트까지 실행하고, 실제 LocalStack 연결 테스트는 로컬에서 선택 실행합니다.

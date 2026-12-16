@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import EndpointConnectionError, NoCredentialsError, ParamValidationError, PartialCredentialsError
 from botocore.stub import Stubber
 
 from tradeflow_common.messaging import ContractError, SqsQueue, SqsSettings, SqsTransportError
@@ -137,3 +137,19 @@ def test_malformed_sdk_response_is_not_an_empty_batch(queue):
         stub.add_response("receive_message", {"Messages": [{"MessageId": "id"}]})
         with pytest.raises(SqsTransportError):
             queue.receive(wait_seconds=0, visibility_seconds=2)
+
+
+@pytest.mark.parametrize("failure,kind", [
+    (NoCredentialsError(), "authorization"),
+    (PartialCredentialsError(provider="test", cred_var="sensitive-name"), "authorization"),
+    (ParamValidationError(report="sensitive-parameter"), "rejected"),
+])
+def test_local_sdk_configuration_error_is_not_temporary_network_failure(queue, event, monkeypatch, failure, kind):
+    def fail(**kwargs):
+        raise failure
+    monkeypatch.setattr(queue._client, "send_message", fail)
+    with pytest.raises(SqsTransportError) as error:
+        queue.publish(event)
+    assert error.value.kind == kind and not error.value.outcome_unknown
+    assert "sensitive" not in str(error.value)
+    assert error.value.__context__ is None
