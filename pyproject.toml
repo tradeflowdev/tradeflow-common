@@ -1,0 +1,24 @@
+# 서비스와 동일한 Python·빌드 도구를 사용하며 공통 모듈만 패키징합니다.
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tradeflow-common"
+version = "0.1.0"
+description = "TradeFlow 공통 메시지 계약 및 SQS 어댑터"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = ["boto3==1.45.0", "pydantic==2.14.3"]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "build==1.4.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tradeflow_common*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["localstack: 명시적으로 활성화하는 실제 로컬 SQS 검증"]

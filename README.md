@@ -1,0 +1,100 @@
+# TradeFlow Common
+
+서비스에서 공유하는 Python 메시지 계약과 SQS 통신 어댑터입니다. 서비스별 DB·주문·키 검증·정산 로직은 소유하지 않습니다. TF-11은 라이브러리와 검증을 제공하며 기존 HTTP 잔고 조회나 실제 주문 실행을 변경하지 않습니다.
+
+## 설치와 배포
+
+Python 3.12를 사용합니다. Common 저장소에서 개발 환경을 준비합니다.
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev]'
+.venv/bin/python -m pytest -q -m 'not localstack'
+.venv/bin/python -m build
+```
+
+서비스에서 로컬로 개발할 때는 **해당 서비스의 가상환경에서** `python -m pip install -e ../tradeflow-common`을 실행할 수 있습니다. 배포 이미지는 상위 폴더의 코드를 직접 import하지 않고 빌드한 wheel을 설치합니다. 예: `python -m pip install /artifacts/tradeflow_common-0.1.0-py3-none-any.whl`. 서비스의 CI·Docker 빌드에 배포할 정확한 Common 버전/아티팩트를 공급하는 작업은 서비스 연결 시 추가합니다. 현재 서비스 의존성은 변경하지 않았고 패키지 저장소 발행도 구성하지 않았습니다.
+
+## 메시지 봉투
+
+| 필드 | 계약 |
+| --- | --- |
+| `event_id` | UUID. Outbox에 저장한 동일 이벤트의 재발행에는 같은 ID 사용 |
+| `event_type` | 서비스가 허용 목록으로 관리하는 이벤트 종류 |
+| `schema_version` | 정수 `1`만 지원. 문자열·bool·다른 버전 거절 |
+| `mode` | `paper` 또는 `live`. 큐·클라이언트·본문의 모드 일치 필요 |
+| `occurred_at` | 시간대가 있는 발생 시각. UTC로 정규화하며 재발행 때 유지 |
+| `payload` | JSON 객체. 회원·주문·체결 등 업무별 스키마는 소비 서비스가 추가 검증 |
+
+추가 봉투 필드·중복 JSON 키·NaN/Infinity·시간대 없는 시각을 거절합니다. 금액·수량은 업무 계약에서 Decimal 문자열로 전달하고 소비 시 검증합니다. Common이 모든 payload의 금액·회원 ID·업무 버전을 검증하는 것은 아닙니다. API Key·JWT·인증 헤더 등 비밀값을 payload에 넣지 않습니다.
+
+```python
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from tradeflow_common.messaging import EventEnvelope
+
+# 검증용 예입니다. 업무 이벤트는 DB 변경과 함께 ID·본문을 Outbox에 한 번 저장합니다.
+event = EventEnvelope(
+    event_id=uuid4(), event_type="ContractProbe", schema_version=1,
+    mode="live", occurred_at=datetime.now(UTC), payload={"user_id": 1, "amount": "0.00000001"},
+)
+body = event.to_json()
+assert EventEnvelope.from_json(body) == event
+```
+
+## 로컬과 운영 설정
+
+큐 이름은 `tradeflow-{mode}-{용도}`이며 FIFO는 `.fifo`로 끝납니다. `mode`는 거래 모드, `environment`는 접속 환경입니다. 운영의 모의 거래도 AWS의 paper 전용 큐를 사용합니다. 소비하는 메시지의 mode를 보고 다른 큐·거래소로 실행 경로를 전환하지 않습니다.
+
+```python
+from tradeflow_common.messaging import SqsQueue, SqsSettings
+
+# 호스트에서는 port-forward 주소, Pod에서는 localstack:4566을 사용합니다.
+settings = SqsSettings(
+    environment="local", mode="live", region="ap-northeast-2",
+    endpoint_url="http://127.0.0.1:4566",
+    queue_url="http://127.0.0.1:4566/queue/ap-northeast-2/000000000000/tradeflow-live-example.fifo",
+)
+queue = SqsQueue(settings, event_types={"ContractProbe"})
+try:
+    # 예제 이름의 큐는 별도로 준비해야 합니다. 이 호출은 큐를 생성하지 않습니다.
+    queue.publish(event, group_id="live:account-1", deduplication_id=str(event.event_id))
+finally:
+    queue.close()
+```
+
+로컬은 허용한 LocalStack 호스트·동일 endpoint 포트만 사용하고 AWS 인증을 `test`/`test`로 명시합니다. 실제 AWS 주소를 로컬 환경으로 설정할 수 없습니다. `.env`를 자동으로 읽지 않으며 LocalStack Personal Auth Token도 앱 클라이언트에 공급하지 않습니다. 계정 토큰은 Infra의 `local/.env` → `localstack-auth-secret` → LocalStack 서버에만 전달합니다.
+
+운영 설정은 `environment="production"`, `endpoint_url=None`, 해당 리전의 `https://sqs.{region}.amazonaws.com/{account}/tradeflow-{mode}-{purpose}` URL을 사용합니다. 중국 리전은 `amazonaws.com.cn`을 지원합니다. 운영은 boto3의 기본 인증 체인을 사용하며 EKS에서는 워크로드 IAM을 공급합니다. `AWS_ENDPOINT_URL` 같은 SDK endpoint 설정의 우회는 비활성화합니다. Common은 IAM·큐 정책을 생성하지 않으며 실제 접근 권한은 AWS 배포에서 검증해야 합니다.
+
+## 발행·수신·삭제 경계
+
+- Standard는 FIFO 그룹·중복 제거 ID를 받지 않습니다. FIFO는 두 식별자를 모두 명시해야 하며 그룹에 `live:` 또는 `paper:` 접두사가 필요합니다. 계좌별 그룹 규칙과 발행 순서 보장은 서비스 계약에서 정합니다.
+- `publish` 성공은 SQS 접수이며 소비·업무 반영 완료가 아닙니다. Standard 중복·순서 역전, FIFO 중복 제거 시간 밖 재발행과 DB 중복 반영은 서비스의 Inbox·업무 버전 검증이 처리합니다.
+- `receive(wait_seconds=..., visibility_seconds=..., max_messages=...)`는 수신한 `Delivery` 목록을 반환합니다. 각 `delivery.event()`가 봉투·허용 이벤트 종류·모드·FIFO 그룹 모드를 검증합니다. 잘못된 본문도 자동 삭제하지 않습니다.
+- 업무는 **Inbox 기록과 업무 DB 변경을 같은 트랜잭션으로 커밋한 뒤** `queue.delete(delivery)`로 수신 확인합니다. 커밋 전 실패하면 삭제하지 않고 재전달/DLQ 정책에 맡깁니다. 다른 큐 클라이언트에서 받은 Delivery로 삭제·가시성 변경을 할 수 없습니다.
+- `change_visibility(delivery, seconds=...)`는 처리 시간 연장이나 재전달에 사용하며 중복 실행 권한을 보장하지 않습니다. 오래된 ReceiptHandle의 삭제 성공만으로 영구 삭제를 단정하지 않으며 Inbox가 재전달을 처리해야 합니다.
+- 배치를 내부에서 병렬 실행하지 않습니다. FIFO 같은 그룹은 호출자가 수신 순서를 유지해 처리해야 합니다.
+
+이 어댑터는 boto3 기반 **동기 Worker용**입니다. FastAPI의 async 요청 경로에서 직접 장시간 polling하지 말고 별도 Worker나 스레드 경계를 사용합니다. 서비스의 long polling·Visibility Timeout·재시도·DLQ·보존 기간은 여기서 임의 확정하지 않습니다. SQS API 범위만 검증하며 SDK 기본 타임아웃·재시도를 사용합니다. Outbox 재시도에도 이벤트 ID와 FIFO 중복 제거 ID를 유지합니다.
+
+통신·권한·프로토콜 실패는 `SqsTransportError`로 전달하며 빈 수신·성공으로 바꾸지 않습니다. `operation`, `kind`, `outcome_unknown`으로 분류하고 원래 SDK 오류 문자열·메시지 본문·ReceiptHandle을 예외/로그에 넣지 않습니다. 발행 결과가 불확실하면 새 업무 주문을 만들어 재실행하지 말고 저장한 이벤트를 기준으로 복구해야 합니다. 라이브러리는 로그를 남기지 않으며, 앱에서도 boto3/botocore DEBUG·HTTP 원문 로깅을 켜지 않습니다.
+
+## 실제 LocalStack 검증
+
+TF-10의 kind LocalStack을 사용합니다. Infra README에 따라 토큰·Secret·이미지·Helm 배포를 준비하고 별도 터미널에서 port-forward합니다.
+
+```bash
+kubectl --context kind-tradeflow-local -n tradeflow port-forward service/localstack 4566:4566
+```
+
+Common 저장소에서 실행합니다.
+
+```bash
+TRADEFLOW_TEST_SQS_ENDPOINT=http://127.0.0.1:4566 .venv/bin/python -m pytest -q -m localstack
+```
+
+각 실행이 만드는 고유 이름의 live 검증 큐만 사용·정리합니다. Standard/FIFO 실제 발행·수신·미삭제 재전달·가시성 변경·명시적 삭제·FIFO 중복 제거·모드 오류 후 재전달을 확인합니다. TF-10의 고정 검증 큐·기존 DB·Upbit에는 접근하지 않습니다. PR CI는 개인 토큰·kind 없이 경계 테스트와 wheel/sdist 빌드를 실행합니다.
+
+무료 LocalStack은 재시작 시 메시지가 초기화됩니다. 이미 Outbox에 발행 성공으로 기록한 이벤트는 이 초기화만으로 자동 재발행되지 않습니다. 소비 완료 확인·재조정·명시적 재발행은 후속 설계에서 검증합니다. SNS/Kafka, Outbox/Inbox 테이블·Worker, 실제 주문·정산 payload와 IAM 운영 검증은 TF-11 범위 밖입니다.

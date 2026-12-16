@@ -1,0 +1,10 @@
+# 개발 환경과 비밀값·빌드 산출물은 패키지 소스와 분리합니다.
+.venv/
+.env
+.env.*
+.secrets/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
