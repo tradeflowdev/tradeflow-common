@@ -13,7 +13,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m build
 ```
 
-서비스에서 로컬로 개발할 때는 **해당 서비스의 가상환경에서** `python -m pip install -e ../tradeflow-common`을 실행할 수 있습니다. 배포 이미지는 상위 폴더의 코드를 직접 import하지 않고 빌드한 wheel을 설치합니다. 예: `python -m pip install /artifacts/tradeflow_common-0.1.0-py3-none-any.whl`. 서비스의 CI·Docker 빌드에 배포할 정확한 Common 버전/아티팩트를 공급하는 작업은 서비스 연결 시 추가합니다. 현재 서비스 의존성은 변경하지 않았고 패키지 저장소 발행도 구성하지 않았습니다.
+서비스에서 로컬로 개발할 때는 **해당 서비스의 가상환경에서** `python -m pip install -e ../tradeflow-common`을 실행할 수 있습니다. DB 저장 기능은 `python -m pip install -e '../tradeflow-common[storage]'`로 설치합니다. 배포 이미지는 상위 폴더의 코드를 직접 import하지 않고 빌드한 wheel을 설치합니다. 예: `python -m pip install '/artifacts/tradeflow_common-0.2.0-py3-none-any.whl[storage]'`. 서비스의 CI·Docker 빌드에 배포할 정확한 Common 버전/아티팩트를 공급하는 작업은 서비스 연결 시 추가합니다. 현재 서비스 의존성은 변경하지 않았고 패키지 저장소 발행도 구성하지 않았습니다.
 
 ## 메시지 봉투
 
@@ -97,4 +97,62 @@ TRADEFLOW_TEST_SQS_ENDPOINT=http://127.0.0.1:4566 .venv/bin/python -m pytest -q 
 
 각 실행이 만드는 고유 이름의 live 검증 큐만 사용·정리합니다. Standard/FIFO 실제 발행·수신·미삭제 재전달·가시성 변경·명시적 삭제·FIFO 중복 제거·모드 오류 후 재전달을 확인합니다. TF-10의 고정 검증 큐·기존 DB·Upbit에는 접근하지 않습니다. PR CI는 개인 토큰·kind 없이 경계 테스트와 wheel/sdist 빌드를 실행합니다.
 
-무료 LocalStack은 재시작 시 메시지가 초기화됩니다. 이미 Outbox에 발행 성공으로 기록한 이벤트는 이 초기화만으로 자동 재발행되지 않습니다. 소비 완료 확인·재조정·명시적 재발행은 후속 설계에서 검증합니다. SNS/Kafka, Outbox/Inbox 테이블·Worker, 실제 주문·정산 payload와 IAM 운영 검증은 TF-11 범위 밖입니다.
+무료 LocalStack은 재시작 시 메시지가 초기화됩니다. 이미 Outbox에 발행 성공으로 기록한 이벤트는 이 초기화만으로 자동 재발행되지 않습니다. 소비 완료 확인·재조정·명시적 재발행은 후속 설계에서 검증합니다. SNS/Kafka, 발행 Worker, 실제 주문·정산 payload와 IAM 운영 검증은 현재 범위 밖입니다.
+
+## TF-12 Outbox/Inbox 저장 기반
+
+`tradeflow_common.messaging.storage`는 서비스가 소유한 PostgreSQL 테이블에 기록하는 선택 모듈입니다. Common DB·엔진·세션·앱 시작 시 테이블 생성을 만들지 않습니다. `MessagingTables.register(Base.metadata)`로 **각 서비스의 metadata**에 테이블을 한 번 등록하고, 해당 서비스의 Alembic에서 스키마 변경을 관리해야 합니다. 기존 kind 서비스 DB에는 아직 이 테이블이나 마이그레이션을 적용하지 않았습니다.
+
+| 테이블 | 역할 |
+| --- | --- |
+| `outbox_events` | event_id별 정규화된 본문·모드·본문 해시를 저장 |
+| `outbox_deliveries` | 이벤트/대상별 SQS 접수 시각·메시지 ID를 독립 기록 |
+| `inbox_events` | consumer/event_id 유일 키·모드·본문 해시로 중복 업무 반영 방지 |
+
+서비스는 READ COMMITTED·AUTOCOMMIT 비활성 연결을 사용합니다. `Connection`을 받는 이유는 별도 DB 세션으로 기록이 분리되지 않게 하기 위해서입니다. Session 기반 서비스도 **업무 변경과 같은 엔진의 `session.connection()`**을 전달합니다. 여러 DB를 한 Session에 묶지 않습니다. 모드와 DB·계정 일치 검증은 각 서비스 설정에 유지합니다.
+
+```python
+from tradeflow_common.messaging.storage import MessagingStore, MessagingTables
+
+# 서비스 초기 모델 등록 단계에서 한 번만 실행합니다. Base는 해당 서비스의 기존 기반입니다.
+tables = MessagingTables.register(Base.metadata)
+store = MessagingStore(tables, mode="live")
+
+# 아래 변수·업무 함수는 서비스에서 제공합니다. Common은 업무 함수·commit을 대신하지 않습니다.
+with SessionLocal.begin() as session:
+    apply_business_change(session)
+    store.append_outbox(session.connection(), event, destinations={"asset-live", "notification"})
+```
+
+같은 이벤트 ID·정규화된 본문·대상 집합을 다시 저장하면 `False`를 반환합니다. payload의 객체 키 순서는 무시하지만 값·발생 시각·이벤트 종류·모드가 달라지거나 전달 대상이 바뀌면 `MessagingConflictError`로 거절합니다. 대상 목록은 최초 발행 의도에 속하며 재호출로 추가하거나 발행 상태를 초기화하지 않습니다. 동일 업무에서 서로 다른 event_id를 발급하면 중복 업무인지 알 수 없으므로 업무 키의 유일성은 서비스가 따로 검증해야 합니다.
+
+```python
+# Inbox 기록과 업무 반영을 같은 외부 트랜잭션에서 커밋합니다.
+with SessionLocal.begin() as session:
+    with store.inbox_once(session.connection(), event, consumer="asset-live") as fresh:
+        if fresh:
+            apply_event_in_business_db(session, event)
+            # ORM의 지연 SQL도 savepoint 안에서 검증하도록 명시적으로 flush합니다.
+            session.flush()
+# 외부 DB commit 성공을 확인한 다음, 이 이벤트를 받은 SQS 클라이언트로 삭제합니다.
+queue.delete(delivery)
+```
+
+`inbox_once`는 새 이벤트에만 `True`를 반환합니다. 중복이면 업무를 실행하지 않고, 같은 consumer/event_id의 다른 본문·모드는 충돌로 거절합니다. 두 소비자가 경쟁하면 PostgreSQL의 유일성 검사로 선행 트랜잭션의 결과를 기다립니다. 먼저 성공하면 후행 처리는 `False`, 먼저 롤백하면 후행 처리가 새 업무를 수행할 수 있습니다.
+
+savepoint는 Inbox와 블록 안의 SQL이 부분 반영되지 않게 하지만 외부 업무 트랜잭션을 커밋하지 않습니다. **블록 내부에서 commit/rollback하거나 외부 API를 호출하지 않습니다.** ORM 사용자는 블록을 벗어나기 전에 `flush()`하고 실패 시 해당 Session의 트랜잭션을 롤백해야 합니다. Common이 ORM의 모든 지연 변경·다른 세션·다른 DB까지 원자적으로 묶어주는 것은 아닙니다. 별도 SQL 연결을 열어 업무를 반영해서도 안 됩니다.
+
+발행기는 `load_outbox`로 저장한 ID·시각·본문을 읽어 SQS에 보내고, 접수 성공 후 `mark_published(..., destination=..., sqs_message_id=...)`로 **대상 하나**만 기록합니다. 이미 기록됐으면 최초 메시지 ID를 보존하고 `False`를 반환합니다. 이 함수는 발행 권한 획득·임대·중복 발행 차단이 아니며 여러 발행기가 동시에 SQS에 보내는 것을 막지 않습니다. 발행 순서·SKIP LOCKED·lease·재시도 정책은 후속 Worker 구현에서 함께 설계해야 합니다. `published_at`은 소비/정산 완료가 아닙니다.
+
+Common의 DB 오류는 SQL·본문·원래 DB 예외 체인을 포함하지 않는 `MessagingStorageError`입니다. 교착·직렬화 실패의 `retryable_transaction=True`도 전체 업무 트랜잭션 재시도 검토 신호이며 자동 재시도하지 않습니다. 서비스의 엔진도 `hide_parameters=True`를 사용하고 SQL DEBUG·예외 인자 로깅을 끕니다. 기록 정리·보존 기간·발행 완료 상태의 재조정 API는 아직 구현하지 않았으며 사용 중인 이벤트를 임의 삭제하지 않습니다.
+
+### 실제 PostgreSQL 검증
+
+테스트는 명시적으로 활성화한 로컬 PostgreSQL에서 테스트마다 `tf12_test_<uuid>` 스키마를 만들고 그 스키마만 정리합니다. 기존 public 테이블·서비스 데이터·PVC를 수정하지 않습니다. 허용 DB 이름은 로컬 관리 DB `postgres` 또는 일회용 Runner의 `tradeflow_common_test`이며, 호스트는 localhost/127.0.0.1입니다. 개인 DB 접속 URL을 Git·채팅·명령 인자에 넣지 말고 별도 테스트 환경변수로 공급합니다.
+
+```bash
+# TRADEFLOW_COMMON_TEST_DATABASE_URL은 비밀값을 출력하지 않는 로컬 설정 경로로 먼저 공급합니다.
+TRADEFLOW_COMMON_TEST_POSTGRES=1 .venv/bin/python -m pytest -q -m postgres
+```
+
+검증 범위는 업무/Outbox 원자적 롤백·커밋, 대상별 완료, 재호출 상태 보존, 본문/모드/대상 충돌, Inbox 외부·블록 롤백, ACK 유실 후 중복 소비, 실제 동시 중복 소비·경쟁 후 롤백 복구, 숨은 commit 방지입니다. 테스트의 statement/lock timeout은 검증이 무한 대기하지 않기 위한 값이며 운영 재시도 정책이 아닙니다. PR CI는 매번 별도 PostgreSQL 16을 만들어 이 검증을 실행합니다. 이것은 서비스 런타임의 공통 DB를 추가하는 구성이 아닙니다.
