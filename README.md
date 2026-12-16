@@ -13,7 +13,11 @@ python3.12 -m venv .venv
 .venv/bin/python -m build
 ```
 
-서비스에서 로컬로 개발할 때는 **해당 서비스의 가상환경에서** `python -m pip install -e ../tradeflow-common`을 실행할 수 있습니다. DB 저장 기능은 `python -m pip install -e '../tradeflow-common[storage]'`로 설치합니다. 배포 이미지는 상위 폴더의 코드를 직접 import하지 않고 빌드한 wheel을 설치합니다. 예: `python -m pip install '/artifacts/tradeflow_common-0.4.0-py3-none-any.whl[storage]'`. 서비스의 CI·Docker 빌드에 배포할 정확한 Common 버전/아티팩트를 공급하는 작업은 서비스 연결 시 추가합니다. 현재 서비스 의존성은 변경하지 않았고 패키지 저장소 발행도 구성하지 않았습니다.
+Trading·Asset은 TF-15부터 각 서비스의 `pyproject.toml`에 선언한 공개 GitHub 아카이브의 **전체 커밋 SHA+SHA-256**으로 Common을 설치합니다. 서비스에서 `python -m pip install -e '.[dev]'`를 실행하면 같은 고정 소스가 설치됩니다. CI와 Docker도 같은 의존성 선언을 사용합니다. 서비스 안에 Common 폴더를 COPY하거나 실행 시 다운로드하지 않습니다.
+
+`python -m pip install -e ../tradeflow-common`은 Common 단독 개발·임시 실험에 사용할 수 있지만 서비스의 고정 설치 검증 대상은 아닙니다. 서비스의 `scripts/check-common-install.py`는 버전·설치 출처·해시·실제 import 경로가 고정 설치와 다르면 실패합니다. Common 로컬 복사본을 서비스 설치 경로로 덮어쓴 상태로 배포하지 않습니다.
+
+서비스 이미지의 pip 설치 계층에서 Common을 다운로드·빌드해 site-packages에 설치하고 별도 계층에서 설치 검사를 실행합니다. 실행 컨테이너는 네트워크 없이 Common을 import할 수 있습니다. 실제 업무의 Worker·테이블/마이그레이션 연결은 후속 단계입니다.
 
 ## 메시지 봉투
 
@@ -252,3 +256,32 @@ TRADEFLOW_COMMON_TEST_POSTGRES=1 TRADEFLOW_TEST_SQS_ENDPOINT=http://127.0.0.1:45
 ```
 
 OutboxPublisher→실제 Standard SQS→InboxConsumer→업무 commit→삭제 실패→재전달 후 업무1회 반영을 확인합니다. 잘못된 모드 메시지가 DB에 반영/삭제되지 않고 실제 DLQ로 이동하는 경로도 검증합니다. 이 검증의 수신/가시성/최대 수신 횟수는 임시 테스트 큐 전용이며 운영 정책이 아닙니다. 새 운영 DB 테이블/컬럼은 추가하지 않고 테스트 큐·스키마만 정리합니다.
+
+
+## TF-15 버전 이력과 서비스 설치 고정
+
+패키지 버전은 기능 단위 이름이고 Git 커밋은 실제 소스의 식별자입니다. 같은 버전의 개발 문서 수정이 이어질 수 있으므로 서비스는 버전 숫자만 믿지 않고 승인한 전체 커밋까지 고정합니다. 현재 별도 태그·GitHub Release·PyPI/CodeArtifact 저장소는 만들지 않았으며 이전 코드는 아래 커밋과 Git 이력으로 식별합니다.
+
+| 버전 | 검증된 main 커밋 | 기능 |
+| --- | --- | --- |
+| 0.1.0 | `570ece917c282fc8799e6ca9173d0271a48089ed` | 봉투 계약·SQS 어댑터 |
+| 0.2.0 | `119eab878cd335bb1c708c1c13819f33c873900e` | Outbox/Inbox 저장 |
+| 0.3.0 | `e4f6f2b3dde71c52860ffdd78b80df0f638467fa` | Standard 발행 Worker |
+| 0.4.0 | `066eaccaa20add42de6c613b8f4a13430db96695` | Standard 소비 Worker |
+
+현재 Trading·Asset이 사용하는 고정은 다음과 같습니다.
+
+- 버전: `0.4.0`
+- 소스: `https://github.com/tradeflowdev/tradeflow-common/archive/066eaccaa20add42de6c613b8f4a13430db96695.zip`
+- 아카이브 SHA-256: `0eefa2f1f1c7781447e003a1498ad417421fa949ba009efd530ef8aff8f75199`
+
+### 업데이트·롤백 절차
+
+1. Common 기능 PR에서 필요에 맞게 버전을 변경하고 CI/검증 후 Merge합니다.
+2. 승인된 전체 커밋의 소스 아카이브를 받아 SHA-256을 확인합니다. Git 태그를 나중에 도입하더라도 태그는 같은 검증 커밋을 가리키는 별칭으로만 사용하고 서비스 설치는 커밋으로 고정합니다.
+3. 대상 서비스 PR에서 `pyproject.toml`의 URL·해시와 `scripts/check-common-install.py`의 기대 버전을 함께 변경합니다. 서비스별로 업데이트 시점을 선택합니다.
+4. 로컬 설치·출처 검사·서비스 테스트·이미지 빌드를 통과한 뒤 Merge·배포합니다. 이전 버전으로 돌아갈 때도 이전 커밋·당시 해시·기대 버전을 사용한 PR로 되돌립니다.
+
+아카이브 해시 불일치는 자동으로 새 해시를 받아 통과시키지 않습니다. 소스와 다운로드 결과를 확인한 뒤 변경을 검토합니다. GitHub 저장소 가용성/공개 범위는 빌드에 필요하며, 컨테이너 실행에는 필요하지 않습니다. 저장소를 비공개로 바꾸거나 운영 패키지 저장소가 필요해지면 인증·배포 경로를 별도로 결정합니다. 새 PAT·GitHub App·AWS 권한을 만들지 않았습니다.
+
+현재 고정 방식은 Common 소스의 동일성을 확인합니다. 모든 간접 의존성이나 베이스 이미지를 완전히 잠그는 구성은 아니며, DB 변경을 동반한 버전의 롤백은 패키지만 되돌려 해결된다고 가정하지 않습니다.
