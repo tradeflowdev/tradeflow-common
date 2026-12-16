@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, ParamValidationError, PartialCredentialsError
 
 from .envelope import ContractError, EventEnvelope
 
@@ -114,6 +114,11 @@ class SqsQueue:
             if status >= 500:
                 kind = "unavailable"
             unknown = status >= 500 and operation != "receive_message"
+        except (NoCredentialsError, PartialCredentialsError):
+            # 인증값 누락은 네트워크 장애가 아니며 Worker가 무한 재시도하지 않게 구분합니다.
+            kind, unknown = "authorization", False
+        except ParamValidationError:
+            kind, unknown = "rejected", False
         except BotoCoreError:
             kind, unknown = "unavailable", operation != "receive_message"
         else:

@@ -1,51 +1,18 @@
 """기존 업무 테이블을 건드리지 않는 임시 스키마에서 실제 트랜잭션·경쟁을 검증합니다."""
 
 from concurrent.futures import ThreadPoolExecutor
-import os
 from threading import Barrier, Event
-from types import SimpleNamespace
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import Column, Integer, MetaData, Table, create_engine, func, select, update
-from sqlalchemy.engine import make_url
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, registry
-from sqlalchemy.schema import CreateSchema, DropSchema, DropTable
+from sqlalchemy.schema import DropTable
 
-from tradeflow_common.messaging.storage import MessagingConflictError, MessagingStorageError, MessagingStore, MessagingTables
+from tradeflow_common.messaging.storage import MessagingConflictError, MessagingStorageError, MessagingStore
 
 pytestmark = pytest.mark.postgres
 
 
-@pytest.fixture
-def db():
-    # 실행 승인을 명시하고 로컬의 테스트 DB 또는 관리 DB에 고유한 스키마만 만듭니다.
-    if os.environ.get("TRADEFLOW_COMMON_TEST_POSTGRES") != "1":
-        pytest.skip("실제 PostgreSQL 검증은 명시적으로 활성화합니다.")
-    raw_url = os.environ.get("TRADEFLOW_COMMON_TEST_DATABASE_URL")
-    if not raw_url:
-        pytest.fail("테스트 PostgreSQL URL을 설정해 주세요.")
-    url = make_url(raw_url)
-    if (url.drivername != "postgresql+psycopg" or url.host not in {"127.0.0.1", "localhost"}
-        or url.database not in {"postgres", "tradeflow_common_test"}):
-        pytest.fail("로컬의 명시적인 테스트 DB만 허용합니다.")
-    engine = create_engine(url, hide_parameters=True, pool_pre_ping=True,
-                           connect_args={"options": "-c statement_timeout=10000 -c lock_timeout=5000"})
-    schema = "tf12_test_" + uuid4().hex
-    metadata = MetaData(schema=schema)
-    tables = MessagingTables.register(metadata)
-    business = Table("business_counter", metadata, Column("id", Integer, primary_key=True), Column("value", Integer, nullable=False))
-    with engine.begin() as connection:
-        connection.execute(CreateSchema(schema))
-        metadata.create_all(connection)
-        connection.execute(business.insert().values(id=1, value=0))
-    try:
-        yield SimpleNamespace(engine=engine, tables=tables, business=business, store=MessagingStore(tables, mode="live"))
-    finally:
-        # 이 테스트가 만든 고유 스키마만 제거하며 public·서비스별 DB·PVC는 수정하지 않습니다.
-        with engine.begin() as connection:
-            connection.execute(DropSchema(schema, cascade=True))
-        engine.dispose()
 
 
 def increment(db, connection):
