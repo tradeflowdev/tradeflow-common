@@ -80,6 +80,11 @@ class Delivery:
 
 
 class SqsQueue:
+    @property
+    def event_types(self) -> frozenset[str]:
+        """소비 Worker가 handler 구성과 비교할 수 있도록 불변 허용 목록을 제공합니다."""
+        return self._types
+
     def __init__(self, settings: SqsSettings, *, event_types: set[str]):
         if not event_types or any(not isinstance(t, str) or not t for t in event_types):
             raise ValueError("지원할 이벤트 종류를 명시해 주세요.")

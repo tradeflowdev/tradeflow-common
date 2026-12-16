@@ -13,7 +13,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m build
 ```
 
-서비스에서 로컬로 개발할 때는 **해당 서비스의 가상환경에서** `python -m pip install -e ../tradeflow-common`을 실행할 수 있습니다. DB 저장 기능은 `python -m pip install -e '../tradeflow-common[storage]'`로 설치합니다. 배포 이미지는 상위 폴더의 코드를 직접 import하지 않고 빌드한 wheel을 설치합니다. 예: `python -m pip install '/artifacts/tradeflow_common-0.3.0-py3-none-any.whl[storage]'`. 서비스의 CI·Docker 빌드에 배포할 정확한 Common 버전/아티팩트를 공급하는 작업은 서비스 연결 시 추가합니다. 현재 서비스 의존성은 변경하지 않았고 패키지 저장소 발행도 구성하지 않았습니다.
+서비스에서 로컬로 개발할 때는 **해당 서비스의 가상환경에서** `python -m pip install -e ../tradeflow-common`을 실행할 수 있습니다. DB 저장 기능은 `python -m pip install -e '../tradeflow-common[storage]'`로 설치합니다. 배포 이미지는 상위 폴더의 코드를 직접 import하지 않고 빌드한 wheel을 설치합니다. 예: `python -m pip install '/artifacts/tradeflow_common-0.4.0-py3-none-any.whl[storage]'`. 서비스의 CI·Docker 빌드에 배포할 정확한 Common 버전/아티팩트를 공급하는 작업은 서비스 연결 시 추가합니다. 현재 서비스 의존성은 변경하지 않았고 패키지 저장소 발행도 구성하지 않았습니다.
 
 ## 메시지 봉투
 
@@ -202,3 +202,53 @@ TRADEFLOW_COMMON_TEST_POSTGRES=1 TRADEFLOW_TEST_SQS_ENDPOINT=http://127.0.0.1:45
 ```
 
 임시 Standard 큐에 실제 발행한 뒤 DB 기록 실패를 주입하고 다시 발행합니다. 두 메시지를 Inbox로 처리해 업무 반영이 한 번인 것을 확인하며 테스트 큐/스키마만 정리합니다. PR CI는 토큰 없이 일회용 PostgreSQL에서 Worker 경쟁·장애 테스트까지 실행하고, 실제 LocalStack 연결 테스트는 로컬에서 선택 실행합니다.
+
+
+## TF-14 Standard Inbox 소비 Worker
+
+`tradeflow_common.messaging.consumer.InboxConsumer`가 수신→계약 검증→Inbox/업무 DB commit→SQS 삭제 요청의 순서를 관리합니다. 서비스의 엔진·store·Standard 큐·소비자 식별자·이벤트별 handler를 주입합니다. 엔진·세션·handler 업무 스키마를 새로 만들지 않고 기존 서비스에 자동 배포하지도 않습니다.
+
+```python
+from tradeflow_common.messaging.consumer import InboxConsumer
+
+# apply_event는 해당 서비스가 구현한 함수입니다. 인자는 (Connection, EventEnvelope)입니다.
+consumer = InboxConsumer(
+    engine, store, asset_queue, consumer="asset-live",
+    handlers={"ContractProbe": apply_event},
+)
+result = consumer.run_once(wait_seconds=poll_seconds, visibility_seconds=visibility_seconds)
+```
+
+큐의 허용 이벤트 목록과 handler 목록은 정확히 일치해야 합니다. 다른 모드·FIFO 큐는 시작 전에 거절합니다. handler는 동기 함수로서 업무 payload를 추가 검증하고 전달받은 **같은 Connection**에서 DB 변경을 끝낸 뒤 `None`을 반환합니다. async/generator 함수와 비동기 callable 객체는 시작 전에 거절하며, 동기 wrapper가 지연 실행 객체나 다른 결과를 반환해도 commit/ACK 전에 실패시킵니다. 자체 commit/rollback·다른 DB 세션·Upbit/Telegram 등 외부 API 호출은 하지 않습니다. 외부 실행이 필요하면 해당 DB에 후속 작업/Outbox 의도를 기록하고 별도 실행 경로로 분리해야 합니다. 이 모듈은 handler를 샌드박싱하거나 외부 주문 실행을 허가하는 기능이 아닙니다.
+
+### 처리와 재전달
+
+- 한 번에 메시지 1개를 수신하고 봉투·이벤트 종류·모드를 확인합니다. 배치 내부 병렬 실행은 하지 않습니다.
+- 새로운 이벤트면 Inbox 기록과 handler의 업무 SQL을 같은 트랜잭션에서 commit합니다. 동일 이벤트의 재전달이면 handler를 반복하지 않고 기존 기록의 본문 해시·모드를 확인합니다.
+- DB commit이 확인된 뒤에만 `queue.delete`를 호출합니다. 반환값 `Consumed`는 event_id·message_id·duplicate를 담으며 `None`은 빈 수신입니다.
+- 계약/본문 충돌·handler 실패·DB 실패에서는 SQS 삭제를 요청하지 않습니다. 잘못된 메시지를 자동 성공 처리하거나 자체 DLQ 큐로 다시 보내지 않으며 재전달·DLQ 이동은 SQS 정책을 따릅니다.
+- commit 후 삭제 실패로 재전달되면 Inbox가 업무 중복을 막습니다. DB commit 응답이 유실되면 DB에 반영됐을 수도 있으므로 삭제하지 않고 재전달에서 Inbox를 대조합니다.
+- 삭제 요청 성공도 Standard의 영구적인 재전달 불가능 보장은 아닙니다. 오래된 ReceiptHandle의 삭제 결과·Standard 재전달을 항상 고려합니다.
+
+`ConsumptionError.notice`에는 stage·kind·db_commit_confirmed·outcome_unknown만 담고 본문·ReceiptHandle·원래 handler/DB/SDK 예외를 넣지 않습니다. **db_commit_confirmed=False는 rollback 확정이 아닙니다.** outcome_unknown=True인 commit 실패는 DB 반영 여부가 불확실한 상태입니다. `continue_polling`은 이 오류 후 다른 메시지를 계속 받을 수 있는지 나타내며 같은 업무를 무조건 재실행하라는 뜻이 아닙니다.
+
+### 반복 실행과 운영 설정
+
+`consumer.run(stop_event, wait_seconds=..., visibility_seconds=..., idle_seconds=..., retry_seconds=..., on_failure=...)`로 실행합니다. polling/visibility/유휴·실패 간격과 오류 관찰 콜백은 호출자가 명시해야 합니다. visibility는 양수이며 운영 기본값을 정하지 않았습니다. 실패 후에는 동기 callback에 안전한 분류를 전달하고 지정 간격을 기다립니다. 오류 callback도 실행을 끝낸 뒤 `None`을 반환해야 합니다. 인증·명확한 SDK 요청 거절·잘못된 DB 실행 설정은 계속 polling하지 않고 예외를 전달합니다. callback 오류도 숨기지 않습니다.
+
+종료 신호는 대기를 깨우고 새 수신을 중단합니다. 진행 중인 동기 receive·handler·DB commit·삭제 요청을 강제 중단하지 않으며, 이미 받은 한 메시지는 정상 종료를 시도합니다. 급작스러운 프로세스 종료는 DB rollback/메시지 재전달과 Inbox로 복구해야 합니다.
+
+visibility 자동 연장·처리 시간 제한·실패 횟수·DLQ 보존/재시도·DB 기록 보존은 아직 확정하지 않았습니다. 오래 처리되어 visibility가 만료되면 다른 Worker가 같은 메시지를 받을 수 있으므로 Inbox와 업무 키가 필요합니다. Standard의 순서 역전은 서비스의 업무 상태/버전 검증이 별도로 처리합니다. FIFO 계좌별 순서·외부 주문 실행 권한은 이 Worker의 보장이 아닙니다. 운영 수치는 AWS 서비스 설정을 확정하는 단계에서 함께 검토합니다.
+
+### 검증
+
+PostgreSQL 테스트는 commit이 다른 연결에 보인 다음에만 삭제하는지, handler/commit 실패 시 미삭제·rollback, 삭제 실패 후 중복 소비, 실제 commit 후 응답 유실, 같은 ID의 다른 본문·동시 소비·프로세스 종료를 검증합니다. 기존 일회용 PostgreSQL PR CI가 이 테스트도 실행합니다.
+
+전체 로컬 경로는 기존 테스트 DB 환경변수·PostgreSQL/LocalStack port-forward를 준비한 뒤 실행합니다.
+
+```bash
+TRADEFLOW_COMMON_TEST_POSTGRES=1 TRADEFLOW_TEST_SQS_ENDPOINT=http://127.0.0.1:4566 \
+  .venv/bin/python -m pytest -q tests/test_consumer_localstack.py
+```
+
+OutboxPublisher→실제 Standard SQS→InboxConsumer→업무 commit→삭제 실패→재전달 후 업무1회 반영을 확인합니다. 잘못된 모드 메시지가 DB에 반영/삭제되지 않고 실제 DLQ로 이동하는 경로도 검증합니다. 이 검증의 수신/가시성/최대 수신 횟수는 임시 테스트 큐 전용이며 운영 정책이 아닙니다. 새 운영 DB 테이블/컬럼은 추가하지 않고 테스트 큐·스키마만 정리합니다.

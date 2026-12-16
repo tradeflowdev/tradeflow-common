@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tradeflow-common"
-version = "0.3.0"
+version = "0.4.0"
 description = "TradeFlow 공통 메시지 계약 및 SQS 어댑터"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
