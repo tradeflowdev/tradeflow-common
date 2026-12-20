@@ -70,6 +70,11 @@ class Delivery:
     _group: str | None
     _fifo: bool
 
+    @property
+    def message_group_id(self) -> str | None:
+        """소비자가 본문 소유자와 실제 FIFO 그룹을 대조할 읽기 전용 메타데이터입니다."""
+        return self._group
+
     def event(self) -> EventEnvelope:
         event = EventEnvelope.from_json(self._body)
         if event.mode != self._mode or event.event_type not in self._types:

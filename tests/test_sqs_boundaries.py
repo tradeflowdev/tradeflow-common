@@ -153,3 +153,13 @@ def test_local_sdk_configuration_error_is_not_temporary_network_failure(queue, e
     assert error.value.kind == kind and not error.value.outcome_unknown
     assert "sensitive" not in str(error.value)
     assert error.value.__context__ is None
+
+
+def test_delivery_exposes_read_only_message_group_without_body_or_receipt():
+    from dataclasses import FrozenInstanceError
+    from tradeflow_common.messaging.sqs import Delivery
+    delivery = Delivery("message", 1, "hidden-body", "hidden-receipt", object(), "live",
+                        frozenset({"ContractProbe"}), "live:user:42", True)
+    assert delivery.message_group_id == "live:user:42"
+    with pytest.raises((FrozenInstanceError, AttributeError, TypeError)):
+        delivery.message_group_id = "live:user:99"
